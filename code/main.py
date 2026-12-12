@@ -165,33 +165,162 @@ class EvidenceStore:
         return ""
 
 
-def metric_status(rows: list[dict[str, Any]], field: str, exists: bool, complete: bool = True) -> str:
-    if not exists or not rows:
+def report_settlement_status(row: dict[str, Any], cutoff: str) -> str:
+    """Classify a report at the publication and settlement cutoffs.
+
+    A NULL settlement date means no separate settlement date is required;
+    value completeness is checked by metric_status. A future dated settlement
+    remains pending. Reports published after the decision cutoff are unusable.
+    """
+    reported_on = row.get("reported_on")
+    if not reported_on or reported_on > cutoff:
         return "unavailable"
+    settles_on = row.get("settles_on")
+    if not settles_on:
+        return "confirmed"
+    return "confirmed" if settles_on <= cutoff else "pending"
+
+
+def aggregate_settlement_status(rows: list[dict[str, Any]], cutoff: str,
+                                complete: bool = True) -> str:
     if not rows:
         return "unavailable"
-    settled = [r for r in rows if r.get(field) is not None and (not r.get("settles_on") or r["settles_on"] <= r["reported_on"])]
-    pending = len(settled) < len(rows) or not complete
-    if pending and settled:
+    states = {report_settlement_status(row, cutoff) for row in rows}
+    if not complete:
+        states.add("unavailable")
+    return next(iter(states)) if len(states) == 1 else "mixed"
+
+
+def metric_status(rows: list[dict[str, Any]], field: str, exists: bool,
+                  complete: bool = True, cutoff: str | None = None) -> str:
+    """Return a metric status based on the request cutoff, not report date.
+
+    A published row with no separate settlement date is confirmed when its
+    metric value is present. A dated row is confirmed only once its settlement
+    date is at or before the cutoff; absent values remain unavailable.
+    """
+    if not exists or not rows:
+        return "unavailable"
+    cutoff = cutoff or "0000-00-00"
+    states = []
+    for row in rows:
+        state = report_settlement_status(row, cutoff)
+        states.append("unavailable" if state == "confirmed" and row.get(field) is None else state)
+    confirmed = sum(state == "confirmed" for state in states)
+    if complete and confirmed == len(rows):
+        return "confirmed"
+    if confirmed:
         return "partial_window"
-    if pending:
+    if "pending" in states:
         return "pending"
-    return "confirmed"
+    if "unknown" in states:
+        return "unknown"
+    return "unavailable"
+
+
+def report_status_details(rows: list[dict[str, Any]], field: str, cutoff: str) -> list[dict[str, Any]]:
+    return [{
+        "source_id": row.get("report_id"),
+        "publication_status": "published",
+        "settlement_status": report_settlement_status(row, cutoff),
+        "value_available": row.get(field) is not None,
+    } for row in rows]
+
+
+def signed_unit_terms(question: str) -> dict[str, dict[str, Any]]:
+    """Extract signed per-unit economics as explicit value-to-ad pairs.
+
+    Parsing is limited to a signed contribution sentence. Each amount must be
+    followed by one ad ID before the next amount, unless the sentence expressly
+    says that the same amount applies to both/each named ads. Ambiguous or
+    conflicting pairings are omitted rather than propagated to other ads.
+    """
+    result: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
+    amount_re = re.compile(r"\$\s*([\d,]+(?:\.\d+)?)")
+    ad_re = re.compile(r"\bad_\d+\b", re.I)
+    sentences = re.split(r"(?<=[.!?])\s+", question)
+    for sentence_index, sentence in enumerate(sentences):
+        if not (re.search(r"\bsigned\b", sentence, re.I)
+                and re.search(r"\bcontribution\b", sentence, re.I)
+                and re.search(r"\bper\s+(?:qualifying\s+)?(?:unit|order|outcome|basket)\b", sentence, re.I)):
+            continue
+        amounts = list(amount_re.finditer(sentence))
+        if not amounts:
+            continue
+        basis = incentive_basis(sentence)
+        if (basis == "unspecified" and sentence_index + 1 < len(sentences)
+                and re.search(r"\b(?:these|those)\s+amounts?\b", sentences[sentence_index + 1], re.I)):
+            basis = incentive_basis(sentences[sentence_index + 1])
+        for index, amount in enumerate(amounts):
+            end = amounts[index + 1].start() if index + 1 < len(amounts) else len(sentence)
+            segment = sentence[amount.end():end]
+            ad_ids = list(dict.fromkeys(m.group(0) for m in ad_re.finditer(segment)))
+            # Also support the explicit inverse form: "ad_09 ... $22 per unit".
+            if not ad_ids:
+                start = amounts[index - 1].end() if index else 0
+                prefix = sentence[start:amount.start()]
+                ad_ids = list(dict.fromkeys(m.group(0) for m in ad_re.finditer(prefix)))
+            share = bool(re.search(r"\b(?:both|each|same)\b", segment, re.I))
+            if not ad_ids or (len(ad_ids) > 1 and not share):
+                ambiguous.update(ad_ids)
+                continue
+            value = float(amount.group(1).replace(",", ""))
+            for current_ad in ad_ids:
+                prior = result.get(current_ad)
+                if prior and prior["unit_value"] != value:
+                    ambiguous.add(current_ad)
+                else:
+                    result[current_ad] = {
+                        "unit_value": value,
+                        "incentive_basis": basis,
+                    }
+    for current_ad in ambiguous:
+        result.pop(current_ad, None)
+    return result
+
+
+def incentive_basis(text: str) -> str:
+    if re.search(r"\b(?:before|prior to)\b.{0,35}\b(?:incentives?|offer credits?)\b", text, re.I):
+        return "before"
+    if (re.search(r"\b(?:after|net of|including|inclusive of)\b.{0,35}\b(?:incentives?|offer credits?)\b", text, re.I)
+            or re.search(r"\balready reflect\w*\b.{0,50}\boffer credits?\b", text, re.I)):
+        return "after"
+    return "unspecified"
 
 
 def signed_unit_value(question: str, ad_id: str) -> float | None:
-    """Extract an explicitly signed per-unit contribution adjacent to an ad ID."""
-    patterns = [
-        rf"\$\s*([\d,]+(?:\.\d+)?)\s+per\s+(?:qualifying\s+)?(?:unit|order|outcome|basket)[^.\n]{{0,100}}?\b{re.escape(ad_id)}\b",
-        rf"\b{re.escape(ad_id)}\b[^.\n]{{0,100}}?\$\s*([\d,]+(?:\.\d+)?)\s+per\s+(?:qualifying\s+)?(?:unit|order|outcome|basket)",
-    ]
-    for pattern in patterns:
-        m = re.search(pattern, question, re.I)
-        if m:
-            return float(m.group(1).replace(",", ""))
-    # The text often gives an amount before "for ad_N".
-    m = re.search(rf"\$\s*([\d,]+(?:\.\d+)?)[^.;\n]{{0,60}}?\bfor\s+{re.escape(ad_id)}\b", question, re.I)
-    return float(m.group(1).replace(",", "")) if m else None
+    """Return only an unambiguous signed value explicitly paired with ad_id."""
+    terms = signed_unit_terms(question).get(ad_id)
+    return float(terms["unit_value"]) if terms else None
+
+
+def request_unit_economics(request: dict[str, str], ad_id: str) -> dict[str, Any] | None:
+    incentive_text = request.get("incentive_cost_usd", "")
+    try:
+        request_incentive = float(incentive_text) if incentive_text.strip() else 0.0
+    except (TypeError, ValueError):
+        return None
+    if request.get("outcome_value_usd", "").strip():
+        try:
+            return {"unit_value": float(request["outcome_value_usd"]),
+                    "incentive": request_incentive, "incentive_basis": "request_field"}
+        except (TypeError, ValueError):
+            return None
+    terms = signed_unit_terms(request["question"]).get(ad_id)
+    if not terms:
+        return None
+    basis = terms["incentive_basis"]
+    if basis == "after":
+        incentive = 0.0
+    elif basis == "before" or request_incentive == 0:
+        incentive = request_incentive
+    else:
+        # Never guess whether the request incentive is already in the signed
+        # contribution amount.
+        return None
+    return {"unit_value": terms["unit_value"], "incentive": incentive,
+            "incentive_basis": basis}
 
 
 def extract_signed_booking_terms(reason: str, limit: dict[str, Any],
@@ -259,18 +388,22 @@ def build_candidates(e: dict[str, Any]) -> list[dict[str, Any]]:
         secrows = [e["secondary"].get(d["delivery_id"]) for d in ds]
         outs = [x for x in outrows if x]
         secs = [x for x in secrows if x]
-        outcome_status = metric_status(outs, "count", bool(outs), len(outs) == len(ds))
-        secondary_status = metric_status(secs, "numerator", bool(secs), len(secs) == len(ds))
+        outcome_status = metric_status(outs, "count", bool(outs), len(outs) == len(ds), req["as_of"])
+        secondary_status = metric_status(secs, "numerator", bool(secs), len(secs) == len(ds), req["as_of"])
         spend = sum(float(d["spend_usd"] or 0) for d in ds)
         outcomes = sum(int(x["count"]) for x in outs if x.get("count") is not None)
         num = sum(int(x["numerator"]) for x in secs if x.get("numerator") is not None)
         den = sum(int(x["denominator"]) for x in secs if x.get("denominator") is not None)
-        if secondary_status == "confirmed" and den == 0:
+        secondary_counts_complete = (len(secs) == len(ds) and all(
+            x.get("numerator") is not None and x.get("denominator") is not None for x in secs))
+        secondary_observed = 100.0 * num / den if den > 0 and secondary_counts_complete else None
+        if secondary_status == "confirmed" and (den == 0 or not secondary_counts_complete):
             secondary_status = "unavailable"
-        sec_value = 100.0 * num / den if den > 0 and secondary_status == "confirmed" else None
+        sec_value = secondary_observed if secondary_status == "confirmed" else None
         primary_name = req["objective"]
-        unit_value = float(req["outcome_value_usd"]) if req["outcome_value_usd"].strip() else signed_unit_value(req["question"], adid)
-        incentive = float(req["incentive_cost_usd"]) if req["incentive_cost_usd"].strip() else 0.0
+        economics = request_unit_economics(req, adid)
+        unit_value = economics["unit_value"] if economics else None
+        incentive = economics["incentive"] if economics else 0.0
         if req["objective"] == "cost_per_outcome":
             primary_value = spend / outcomes if outcomes > 0 and outcome_status == "confirmed" else None
             primary_unit = "USD"
@@ -311,25 +444,30 @@ def build_candidates(e: dict[str, Any]) -> list[dict[str, Any]]:
         if remaining_capacity is not None and remaining_capacity > 0 and rate > 0:
             cap = min(cap, remaining_capacity / rate)
         signed_terms = None
+        signed_terms = None
         if req["objective"] == "net_value" and unit_value is None and len(current_limits) == 1:
             signed_terms = extract_signed_booking_terms(
                 str(current_limits[0].get("reason") or ""), current_limits[0], req, cap)
             if signed_terms:
                 unit_value = signed_terms["unit_value"]
                 incentive = signed_terms["incentive"]
+                economics = {"unit_value": unit_value, "incentive": incentive,
+                             "incentive_basis": "before"}
                 primary_value = outcomes * (unit_value - incentive) - spend if outcome_status == "confirmed" else None
                 primary_status = outcome_status if primary_value is not None else primary_status
                 evidence_ok = (scope["eligible"] == 1 and outcome_status == "confirmed"
                                and secondary_status == "confirmed" and meets is True)
         planning_cap = min(cap, float(req["budget_usd"]))
-        forecast_outcomes = math.floor(rate * planning_cap + 1e-9)
+        forecast_outcomes = math.floor(rate * planning_cap + 1e-9) if outcome_status == "confirmed" else None
         forecast_net_value = ((forecast_outcomes * (unit_value - incentive) - planning_cap)
-                              if unit_value is not None and outcome_status == "confirmed" else None)
-        forecast_gross_value = forecast_outcomes * unit_value if unit_value is not None and outcome_status == "confirmed" else None
-        forecast_incentives = forecast_outcomes * incentive if unit_value is not None and outcome_status == "confirmed" else None
+                              if unit_value is not None and outcome_status == "confirmed" and forecast_outcomes is not None else None)
+        forecast_gross_value = (forecast_outcomes * unit_value
+                                if unit_value is not None and outcome_status == "confirmed" and forecast_outcomes is not None else None)
+        forecast_incentives = (forecast_outcomes * incentive
+                               if unit_value is not None and outcome_status == "confirmed" and forecast_outcomes is not None else None)
         if cap <= 0:
             evidence_ok = False
-        if req["objective"] == "max_confirmed_outcomes" and forecast_outcomes <= 0:
+        if req["objective"] == "max_confirmed_outcomes" and (forecast_outcomes is None or forecast_outcomes <= 0):
             evidence_ok = False
         if req["objective"] == "net_value" and (forecast_net_value is None or forecast_net_value <= 0):
             evidence_ok = False
@@ -338,7 +476,12 @@ def build_candidates(e: dict[str, Any]) -> list[dict[str, Any]]:
             "deliveries": ds, "delivery_ids": ids, "spend": spend,
             "outcomes": outcomes, "primary_name": primary_name,
             "primary_value": primary_value, "primary_unit": primary_unit,
+            "outcome_status": outcome_status,
+            "primary_observed_value": (spend / outcomes if req["objective"] == "cost_per_outcome" and outcomes > 0 else
+                                       outcomes * (unit_value - incentive) - spend if req["objective"] == "net_value" and unit_value is not None else
+                                       outcomes if req["objective"] == "max_confirmed_outcomes" else None),
             "primary_status": primary_status, "secondary_value": sec_value,
+            "secondary_observed_value": secondary_observed,
             "secondary_status": secondary_status, "secondary_num": num,
             "secondary_den": den, "secondary_limit": limit,
             "secondary_operator": operator, "meets_limit": meets,
@@ -347,6 +490,9 @@ def build_candidates(e: dict[str, Any]) -> list[dict[str, Any]]:
             "evidence_ok": evidence_ok, "outcome_reports": outs,
             "secondary_reports": secs,
             "unit_value": unit_value, "incentive": incentive,
+            "unit_economics": economics,
+            "outcome_settlement_status": aggregate_settlement_status(outs, req["as_of"], len(outs) == len(ds)),
+            "secondary_settlement_status": aggregate_settlement_status(secs, req["as_of"], len(secs) == len(ds)),
             "forecast_outcomes": forecast_outcomes, "forecast_net_value": forecast_net_value,
             "forecast_gross_value": forecast_gross_value,
             "forecast_incentives": forecast_incentives,
@@ -396,15 +542,33 @@ def comparison_objects(e: dict[str, Any]) -> list[dict[str, Any]]:
             sec = [x for x in sec if x]
             outcome_complete = len(out) == len(delivery_ids) and all(x.get("count") is not None for x in out)
             secondary_complete = len(sec) == len(delivery_ids) and all(x.get("numerator") is not None and x.get("denominator") not in (None, 0) for x in sec)
+            outcome_status = metric_status(out, "count", bool(out), outcome_complete, req["as_of"])
+            secondary_status = metric_status(sec, "numerator", bool(sec), secondary_complete, req["as_of"])
             n = sum(int(x["count"]) for x in out if x.get("count") is not None)
             s = sum(float(d["spend_usd"] or 0) for d in ds)
             nums = sum(int(x["numerator"]) for x in sec if x.get("numerator") is not None)
             dens = sum(int(x["denominator"]) for x in sec if x.get("denominator") is not None)
-            rate = 100 * nums / dens if dens and secondary_complete else None
+            rate = 100 * nums / dens if dens and secondary_status == "confirmed" else None
             op = req["secondary_operator"]
             limit = float(req["secondary_limit_pct"])
             passes = None if rate is None else (rate <= limit if op == "<=" else rate >= limit)
-            findings.append(f"{arm_id}: deliveries {', '.join(delivery_ids)}; spend ${s:.2f}; {n if outcome_complete else 'partial/pending'} qualifying outcomes; cost/outcome {'$%.2f' % (s/n) if n and outcome_complete else 'undefined'}; secondary {rate if rate is not None else 'pending/unavailable'}% from {nums}/{dens}; limit {op}{limit:g}% pass={passes}.")
+            if outcome_status == "confirmed":
+                outcome_result = f"{n} confirmed qualifying outcomes"
+            elif outcome_status == "unavailable":
+                outcome_result = "qualifying outcome report unavailable"
+            elif outcome_complete:
+                outcome_result = f"{n} published qualifying outcomes; settlement {outcome_status}"
+            else:
+                outcome_result = f"published outcome reports incomplete; settlement {outcome_status}"
+            if rate is not None:
+                secondary_result = f"{rate:.2f}%"
+            elif secondary_status == "unavailable":
+                secondary_result = "unavailable"
+            elif secondary_complete:
+                secondary_result = f"not confirmed (settlement {secondary_status}; published {nums}/{dens})"
+            else:
+                secondary_result = f"not confirmed (settlement {secondary_status}; published counts incomplete)"
+            findings.append(f"{arm_id}: deliveries {', '.join(delivery_ids)}; spend ${s:.2f}; {outcome_result}; cost/outcome {'$%.2f' % (s/n) if n and outcome_status == 'confirmed' else 'undefined'}; secondary {secondary_result}; limit {op}{limit:g}% pass={passes}.")
             for m in members:
                 varied.add(m["changed_element"])
                 fixed.update(x.strip() for x in m["held_fixed"].split(",") if x.strip())
@@ -503,9 +667,11 @@ def evidence_references(e: dict[str, Any], candidates: list[dict[str, Any]]) -> 
         for d in c["deliveries"]:
             add(d["delivery_id"], f"{c['ad_id']} delivery on {d['delivery_date']}; spend ${d['spend_usd']:.2f}; {d['impressions']} impressions and {d['clicks']} clicks.")
         for x in c["outcome_reports"]:
-            add(x.get("report_id"), f"{x['event']} count={x['count']} reported {x['reported_on']}; {x.get('measurement_definition') or 'outcome snapshot'}.")
+            state = report_settlement_status(x, r["as_of"])
+            add(x.get("report_id"), f"{x['event']} published count={x['count']} reported {x['reported_on']}; settlement={state}; {x.get('measurement_definition') or 'outcome snapshot'}.")
         for x in c["secondary_reports"]:
-            add(x.get("report_id"), f"{x['metric']} {x['numerator']}/{x['denominator']} over {x['window_days']} days; reported {x['reported_on']}.")
+            state = report_settlement_status(x, r["as_of"])
+            add(x.get("report_id"), f"{x['metric']} published {x['numerator']}/{x['denominator']} over {x['window_days']} days; reported {x['reported_on']}; settlement={state}.")
         for x in c["limits"]:
             add(x.get("limit_id"), f"Ad/scope limit effective {x['effective_on']}: max spend={x['max_spend_usd']}, capacity={x['remaining_capacity']}; {x['reason']}")
     for d in e["context_deliveries"]:
@@ -513,8 +679,8 @@ def evidence_references(e: dict[str, Any], candidates: list[dict[str, Any]]) -> 
         add(d["delivery_id"], f"Question-cited or comparison delivery for ad {d['ad_id']} ({ad.get('brand', 'unknown')}) on {d['delivery_date']}; scope {d['scope_id']}; spend ${d['spend_usd']:.2f}.")
         out = e["outcomes"].get(d["delivery_id"])
         sec = e["secondary"].get(d["delivery_id"])
-        if out: add(out.get("report_id"), f"{out['event']} count={out['count']} reported {out['reported_on']}.")
-        if sec: add(sec.get("report_id"), f"{sec['metric']} {sec['numerator']}/{sec['denominator']} over {sec['window_days']} days; reported {sec['reported_on']}.")
+        if out: add(out.get("report_id"), f"{out['event']} published count={out['count']} reported {out['reported_on']}; settlement={report_settlement_status(out, r['as_of'])}.")
+        if sec: add(sec.get("report_id"), f"{sec['metric']} published {sec['numerator']}/{sec['denominator']} over {sec['window_days']} days; reported {sec['reported_on']}; settlement={report_settlement_status(sec, r['as_of'])}.")
     for x in e["ab"]:
         add(x["comparison_id"], f"Completed comparison arm {x['arm_id']}; changed={x['changed_element']}; fixed={x['held_fixed']}.")
     for x in e["video"]:
@@ -601,6 +767,9 @@ def parse_explicit_option_set(req: dict[str, str], candidates: list[dict[str, An
                 valid = False
                 break
             candidate = matches_for_component[0]
+            if not candidate["evidence_ok"]:
+                valid = False
+                break
             if comp["amount"] > candidate["cap"] + 0.001:
                 valid = False
                 break
@@ -637,12 +806,11 @@ def parse_explicit_option_set(req: dict[str, str], candidates: list[dict[str, An
         else:
             score = 0.0
             for comp, candidate in resolved:
-                unit = float(req["outcome_value_usd"]) if req["outcome_value_usd"].strip() else signed_unit_value(question, comp["ad_id"])
-                incentive = float(req["incentive_cost_usd"]) if req["incentive_cost_usd"].strip() else 0.0
-                if unit is None:
+                economics = request_unit_economics(req, comp["ad_id"])
+                if economics is None:
                     valid = False
                     break
-                score += comp["outcomes"] * (unit - incentive) - comp["amount"]
+                score += comp["outcomes"] * (economics["unit_value"] - economics["incentive"]) - comp["amount"]
             if not valid:
                 continue
         complete.append({"label": option["label"], "components": resolved, "price": price,
@@ -701,16 +869,31 @@ def build_plan(e: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
                             for comp, c in selected_option["components"]}
                            if selected_option else {})
     for c in candidates:
+        secondary_output_status = "unavailable" if c["secondary_status"] == "unknown" else c["secondary_status"]
         sec = {
             "name": req["secondary_metric"], "value": round(c["secondary_value"], 4) if c["secondary_value"] is not None else None,
-            "unit": "percent", "status": c["secondary_status"], "operator": c["secondary_operator"],
+            "unit": "percent", "status": secondary_output_status, "operator": c["secondary_operator"],
             "limit": c["secondary_limit"], "meets_limit": c["meets_limit"],
         }
+        if c["secondary_status"] != "confirmed":
+            sec["publication_status"] = "published" if c["secondary_reports"] else "unavailable"
+            sec["settlement_status"] = c["secondary_settlement_status"]
+            if c["secondary_observed_value"] is not None:
+                sec["published_value"] = round(c["secondary_observed_value"], 4)
+        primary_output_status = "unavailable" if c["primary_status"] == "unknown" else c["primary_status"]
         primary = {"name": c["primary_name"], "value": round(c["primary_value"], 4) if c["primary_value"] is not None else None,
-                  "unit": c["primary_unit"], "status": c["primary_status"]}
+                   "unit": c["primary_unit"], "status": primary_output_status}
+        if c["outcome_status"] != "confirmed":
+            primary["publication_status"] = "published" if c["outcome_reports"] else "unavailable"
+            primary["settlement_status"] = c["outcome_settlement_status"]
+            if c["primary_observed_value"] is not None:
+                primary["published_value"] = round(c["primary_observed_value"], 4)
         m = {"ad_variant_id": c["ad_id"], "scope": {"scope_id": c["scope_id"]},
-             "spend_usd": money(c["spend"]), "qualifying_outcomes": c["outcomes"],
+             "spend_usd": money(c["spend"]),
+             "qualifying_outcomes": c["outcomes"] if c["outcome_status"] == "confirmed" else None,
              "primary": primary, "secondary": sec}
+        if c["outcome_status"] != "confirmed" and c["outcome_reports"]:
+            m["published_qualifying_outcomes"] = c["outcomes"]
         if c["secondary_reports"]:
             m["secondary"]["numerator"] = c["secondary_num"]
             m["secondary"]["denominator"] = c["secondary_den"]
@@ -743,6 +926,14 @@ def build_plan(e: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     # asset and grounding the proposed element in case evidence.
     creatives = creative_recommendations(req, proposal, chosen, e)
     refs = evidence_references(e, candidates)
+    for c in candidates:
+        if c["unit_economics"]:
+            for ref in refs:
+                if ref["source_id"] == req["case_id"]:
+                    ref["detail"] += (f" Signed per-unit economics for {c['ad_id']}: "
+                                       f"${c['unit_value']:.2f}, incentive basis={c['unit_economics']['incentive_basis']}, "
+                                       f"deduction=${c['incentive']:.2f}.")
+                    break
     if selected_option:
         for ref in refs:
             if ref["source_id"] == req["case_id"]:
@@ -773,7 +964,12 @@ def build_plan(e: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
                                            for c in economic_candidates):
                 rationale = "No allocation: every eligible placement with settled primary and secondary evidence has non-positive projected net value at its validated booking amount. The request budget remains unallocated."
             else:
-                rationale = "No allocation: signed per-outcome economics or confirmed eligible performance could not be validated from the available request and source records. The request budget remains unallocated."
+                states = {c["outcome_status"] for c in candidates if c["scope"].get("eligible") == 1}
+                secondary_states = {c["secondary_status"] for c in candidates if c["scope"].get("eligible") == 1}
+                if "unknown" in states or "pending" in states or "unknown" in secondary_states or "pending" in secondary_states:
+                    rationale = "No allocation: published outcome or secondary reports are pending or have unknown settlement status, so a confirmed result and settled limit pass cannot be established. The request budget remains unallocated."
+                else:
+                    rationale = "No allocation: signed per-outcome economics or confirmed eligible performance could not be validated from the available request and source records. The request budget remains unallocated."
         else:
             rationale = "No allocation: the available evidence did not establish a confirmed qualifying result and measured secondary-limit pass for an eligible placement within its caps. The request budget remains unallocated."
     row = {
@@ -798,6 +994,11 @@ def build_plan(e: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
                         "spend": money(c["spend"]), "outcomes": c["outcomes"], "primary_value": c["primary_value"],
                         "primary_status": c["primary_status"], "secondary_value": c["secondary_value"],
                         "secondary_status": c["secondary_status"], "meets_limit": c["meets_limit"],
+                        "outcome_settlement_status": c["outcome_settlement_status"],
+                        "secondary_settlement_status": c["secondary_settlement_status"],
+                        "outcome_reports": report_status_details(c["outcome_reports"], "count", req["as_of"]),
+                        "secondary_reports": report_status_details(c["secondary_reports"], "numerator", req["as_of"]),
+                        "unit_economics": c["unit_economics"],
                         "cap": c["cap"], "eligible_to_allocate": c["evidence_ok"],
                         "signed_terms": c["signed_terms"], "projected_outcomes": c["forecast_outcomes"],
                         "projected_gross_value": c["forecast_gross_value"],
